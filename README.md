@@ -11,7 +11,7 @@ It scans `/proc` on an interval to detect running games (native, Proton, and non
 
 - Linux only, systemd only
 - Supports both native and Proton games. Steam game detection works by matching `steamapps/common` in process paths.
-- Non-Steam Wine/Proton games (Battle.net, Lutris, Heroic, plain Wine) are detected by matching the `.exe` in the process command line against the executable names in Discord's detectable list.
+- Non-Steam Wine/Proton games (Epic Games, Battle.net, Lutris, Heroic, plain Wine) are detected by matching the `.exe` in the process command line against `manual_mappings` and the executable names in Discord's detectable list.
 - Only detects games. Could potentially scan for other processes (KiCad, VSCode, Neovim, etc.)
 - Only tracks one game at a time (first match in `/proc`).
 - Activity status shows your distro name instead of game-specific rich presence assets.
@@ -86,19 +86,23 @@ make uninstall
     "pressure-vessel-wrap"
   ],
 
-  // override the Discord client ID lookup for a given Steam folder name.
-  // useful when Discord's detectable name doesn't match the folder name
-  // (e.g. "Yakuza Kiwami 3 & Dark Ties" vs Steam's "YakuzaKiwami3").
-  // keys are exact Steam folder names; values are Discord application IDs.
+  // override the Discord client ID lookup for a Steam folder name or a
+  // Windows executable name / path suffix (case-insensitive, ending in .exe).
+  // useful when Discord's detectable name doesn't match the Steam folder
+  // (e.g. "Yakuza Kiwami 3 & Dark Ties" vs Steam's "YakuzaKiwami3") or when a
+  // non-Steam game's .exe is missing from Discord's detectable list
+  // (e.g. original Death Stranding's "DeathStranding.exe").
   "manual_mappings": {
-    "YakuzaKiwami3": "1464821189921996860"
+    "YakuzaKiwami3": "1464821189921996860",
+    "DeathStranding.exe": "1402418429973233786"
   }
 }
 ```
 
 ### Manual mappings
 
-When automatic name matching fails (Discord's detectable name differs from the Steam folder), add an entry to `manual_mappings`.
+When automatic detection or name matching fails — either because Discord's detectable name differs from the Steam folder, or because a non-Steam Wine/Proton game's `.exe` is missing from Discord's detectable list — add an entry to `manual_mappings`.
+Keys can be an exact Steam folder name (e.g. `"YakuzaKiwami3"`) or a case-insensitive Windows `.exe` filename / path suffix (e.g. `"DeathStranding.exe"` or `"DeathStranding/DeathStranding.exe"`).
 The cache at `~/.cache/discord-rpc-bridge/games.json` already has every detectable game, so you don't need to re-download anything.
 
 ```sh

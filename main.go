@@ -46,6 +46,7 @@ var (
 	}
 	manualMappings    = map[string]string{}
 	nameToID          = make(map[string]string)
+	idToName          = make(map[string]string)
 	exeIndex          = make(map[string][]exeMatch)
 	nonAlphanumeric   = regexp.MustCompile(`[^a-z0-9]`)
 	httpClient        = &http.Client{Timeout: 30 * time.Second}
@@ -72,6 +73,7 @@ type Executable struct {
 type exeMatch struct {
 	suffix   string // lowercase, forward slashes
 	gameName string
+	clientID string
 }
 
 type DetectableApp struct {
@@ -114,6 +116,7 @@ type DiscordRpcPayload struct {
 func populateMap(apps []DetectableApp) {
 	for _, app := range apps {
 		nameToID[normalizeGameName(app.Name)] = app.ID
+		idToName[app.ID] = app.Name
 
 		for _, exe := range app.Executables {
 			if exe.OS != "win32" {
@@ -124,7 +127,7 @@ func populateMap(apps []DetectableApp) {
 			if base == "" {
 				continue
 			}
-			exeIndex[base] = append(exeIndex[base], exeMatch{suffix: suffix, gameName: app.Name})
+			exeIndex[base] = append(exeIndex[base], exeMatch{suffix: suffix, gameName: app.Name, clientID: app.ID})
 		}
 	}
 	log.Printf("Indexed %d known games and %d Windows executable names.", len(nameToID), len(exeIndex))
@@ -352,28 +355,83 @@ func extractSteamGameName(fullPath string) string {
 	return ""
 }
 
-// match a Windows executable path from a cmdline against Discord's game list.
-// returns the Discord game name, or "" if the path isn't a known game executable
-func matchWindowsExecutable(path string) string {
+// derive a display name for a manual .exe mapping: prefer Discord's official
+// app name when the client ID is in the detectable list, otherwise strip the
+// directory prefix and .exe extension from the configured key.
+func manualExeDisplayName(key, clientID string) string {
+	if name, ok := idToName[clientID]; ok && name != "" {
+		return name
+	}
+	norm := strings.ReplaceAll(key, "\\", "/")
+	base := norm[strings.LastIndex(norm, "/")+1:]
+	if len(base) > 4 && strings.EqualFold(base[len(base)-4:], ".exe") {
+		return base[:len(base)-4]
+	}
+	return base
+}
+
+// match a normalized lowercase forward-slash .exe path against .exe entries in
+// manual_mappings. picks the longest matching suffix for deterministic priority
+// when both a bare filename and a path-qualified suffix match.
+func matchManualExecutable(normPath string) (string, string) {
+	var bestKey, bestSuffix, bestID string
+	for key, id := range manualMappings {
+		if id == "" {
+			continue
+		}
+		suffix := strings.TrimLeft(strings.ToLower(strings.ReplaceAll(key, "\\", "/")), "/")
+		if !strings.HasSuffix(suffix, ".exe") {
+			continue
+		}
+		base := suffix[strings.LastIndex(suffix, "/")+1:]
+		if base == ".exe" {
+			continue
+		}
+		if normPath != suffix && !strings.HasSuffix(normPath, "/"+suffix) {
+			continue
+		}
+		if len(suffix) > len(bestSuffix) || (len(suffix) == len(bestSuffix) && (bestSuffix == "" || key < bestKey)) {
+			bestKey = key
+			bestSuffix = suffix
+			bestID = id
+		}
+	}
+	if bestID == "" {
+		return "", ""
+	}
+	return manualExeDisplayName(bestKey, bestID), bestID
+}
+
+// match a Windows executable path from a cmdline against manual_mappings and
+// Discord's game list. returns (gameName, clientID), or ("", "") if the path
+// isn't a known game executable.
+func matchWindowsExecutable(path string) (string, string) {
 	p := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
 	if !strings.HasSuffix(p, ".exe") {
-		return ""
+		return "", ""
+	}
+
+	if name, id := matchManualExecutable(p); name != "" {
+		return name, id
 	}
 
 	for _, m := range exeIndex[p[strings.LastIndex(p, "/")+1:]] {
 		if p == m.suffix || strings.HasSuffix(p, "/"+m.suffix) {
-			return m.gameName
+			if id, ok := manualMappings[m.gameName]; ok && id != "" {
+				return m.gameName, id
+			}
+			return m.gameName, m.clientID
 		}
 	}
-	return ""
+	return "", ""
 }
 
-// try to find the game name from the process's cmdline args (for Proton/Wine games)
-func scanCmdline(pidStr string) string {
+// try to find the game name (and optional client ID) from the process's cmdline args (for Proton/Wine games)
+func scanCmdline(pidStr string) (string, string) {
 	// /proc/<pid>/cmdline args separated by null bytes (\0)
 	data, err := os.ReadFile(filepath.Join("/proc", pidStr, "cmdline"))
 	if err != nil {
-		return ""
+		return "", ""
 	}
 
 	args := bytes.Split(data, []byte{0})
@@ -383,7 +441,7 @@ func scanCmdline(pidStr string) string {
 	// process's cmdline still carries the wrapped game's path.
 	if len(args) > 0 && len(args[0]) > 0 {
 		if ignoredProcesses[filepath.Base(string(args[0]))] {
-			return ""
+			return "", ""
 		}
 	}
 
@@ -395,30 +453,30 @@ func scanCmdline(pidStr string) string {
 		name := extractSteamGameName(path)
 
 		if name != "" && !isIgnoredGame(name) {
-			return name
+			return name, ""
 		}
 	}
 
 	// fallback for non-Steam Windows games: the cmdline has no steamapps path,
-	// so match the .exe itself against Discord's executable list
+	// so match the .exe itself against manual_mappings and Discord's executable list
 	for _, arg := range args {
 		if len(arg) == 0 {
 			continue
 		}
-		name := matchWindowsExecutable(string(arg))
+		name, clientID := matchWindowsExecutable(string(arg))
 
 		if name != "" && !isIgnoredGame(name) {
-			return name
+			return name, clientID
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // scan active processes of current user for active games
-func scanProcesses() (string, int) {
+func scanProcesses() (string, string, int) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return "", 0
+		return "", "", 0
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -432,7 +490,7 @@ func scanProcesses() (string, int) {
 		}
 
 		// check symlink for native Steam games
-		var gameName string
+		var gameName, clientID string
 		exePath, err := os.Readlink(filepath.Join("/proc", pidStr, "exe")) // /proc/<pid>/exe
 		if err == nil {
 			// skip wrapper/launcher processes that carry game paths in their cmdline
@@ -444,15 +502,15 @@ func scanProcesses() (string, int) {
 
 		// fallback: check command line args (for proton games)
 		if gameName == "" {
-			gameName = scanCmdline(pidStr)
+			gameName, clientID = scanCmdline(pidStr)
 		}
 
 		if gameName != "" && !isIgnoredGame(gameName) {
 			pid, _ := strconv.Atoi(pidStr)
-			return gameName, pid
+			return gameName, clientID, pid
 		}
 	}
-	return "", 0
+	return "", "", 0
 }
 
 // read /etc/os-release to display in the Discord status
@@ -637,7 +695,7 @@ func main() {
 
 	log.Printf("Starting process scanner with interval of %v second(s)", scanInterval.Seconds())
 	scan := func() {
-		gameName, pid := scanProcesses()
+		gameName, targetClientID, pid := scanProcesses()
 
 		if gameName == "" {
 			// no game running, clear status if connected
@@ -649,7 +707,9 @@ func main() {
 			}
 			return
 		}
-		targetClientID := resolveClientID(gameName)
+		if targetClientID == "" {
+			targetClientID = resolveClientID(gameName)
+		}
 
 		// if connected, but ID wrong, disconnect
 		if ipcConn != nil && currentClientID != targetClientID {

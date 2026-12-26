@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Support Windows executable names and path suffixes (e.g. `DeathStranding.exe` or `DeathStranding/DeathStranding.exe`, case-insensitive) in `manual_mappings` so non-Steam Wine/Proton games whose `.exe` is missing from Discord's detectable list (or needs a different client ID) can be mapped explicitly. Manual `.exe` mappings take precedence over Discord's executable index, resolve the official Discord app name for the activity display text when the ID is in `games.json`, and prefer the longest matching path suffix when multiple entries match.
 - Detect non-Steam Wine/Proton games (Battle.net, Lutris, Heroic, plain Wine) by matching the `.exe` in a process's command line against the executable names in Discord's detectable list — previously only paths containing `steamapps/common` were recognized, so World of Warcraft and other launcher-installed games were missed. Matching follows Discord's own path-suffix rule, so an entry like `_retail_/wow.exe` won't match an unrelated `wow.exe`. Steam path matching still takes precedence.
 
 ## 0.1.2
